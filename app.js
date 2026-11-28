@@ -161,13 +161,21 @@ function resolveHost(host) {
 
 // VLE-SS处理（send/duplex 由调用方注入：WS 用 ws.send + WebSocketStream，HTTPUpgrade 用 socket.write + socket）
 function handleVlsConnection(send, duplex, msg) {
+  // 首包截断时不要抛异常（会崩掉整个进程），直接返回 false 让调用方关掉这条流
+  if (msg.length < 19) return false;
   const [VERSION] = msg;
   const id = msg.slice(1, 17);
   if (!id.every((v, i) => v == parseInt(uuid.substr(i * 2, 2), 16))) return false;
 
   let i = msg.slice(17, 18).readUInt8() + 19;
+  if (msg.length < i + 2) return false;
   const port = msg.slice(i, i += 2).readUInt16BE(0);
+  if (msg.length < i + 1) return false;
   const ATYP = msg.slice(i, i += 1).readUInt8();
+  if (ATYP === 1 && msg.length < i + 4) return false;
+  if (ATYP === 2 && (msg.length < i + 1 || msg.length < i + 1 + msg.slice(i, i + 1).readUInt8())) return false;
+  if (ATYP === 3 && msg.length < i + 16) return false;
+  if (ATYP !== 1 && ATYP !== 2 && ATYP !== 3) return false;
   const host = ATYP == 1 ? msg.slice(i, i += 4).join('.') :
     (ATYP == 2 ? new TextDecoder().decode(msg.slice(i + 1, i += 1 + msg.slice(i, i + 1).readUInt8())) :
       (ATYP == 3 ? msg.slice(i, i += 16).reduce((s, b, i, a) => (i % 2 ? s.concat(a.slice(i - 1, i + 1)) : s), []).map(b => b.readUInt16BE(0).toString(16)).join(':') : ''));
@@ -538,7 +546,8 @@ function xhttpDestroy(session) {
 
 function xhttpAttachDownload(session, res) {
   session.downloadRes = res;
-  try { res.writeHead(200, { 'Content-Type': 'application/octet-stream' }); } catch (e) {}
+  // 告诉边缘代理不要缓冲这条长连接响应，否则 XHTTP 下行流会被憋住
+  try { res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no' }); } catch (e) {}
   for (const b of session.pendingDown) { try { res.write(b); } catch (e) {} }
   session.pendingDown = [];
   res.on('close', () => xhttpDestroy(session));
@@ -654,11 +663,43 @@ wss.on('connection', (ws, req) => {
     return;
   }
 
-  const duplex = createWebSocketStream(ws);
+  // 注意：不能先 createWebSocketStream 再用 once('message') 取首包——
+  // createWebSocketStream 会把每条消息都推进 duplex，同时 once 也拿到同一条，
+  // 首包会被重复送进目标流（纯 HTTP 目标能容忍，TLS 目标握手会被垃圾字节打断）。
+  // 改成先攒首包、判别通过后再建 duplex，后续消息只走 duplex。
   const send = (b) => { try { ws.send(b); } catch (e) {} };
-  ws.once('message', msg => {
-    if (!dispatchFirstBytes(send, duplex, Buffer.from(msg))) ws.close();
-  }).on('error', () => { });
+  let chunks = [], len = 0, decided = false, timer = null;
+  const tryDispatch = () => {
+    if (decided) return;
+    const msg = Buffer.concat(chunks);
+    if (msg.length >= 58 || (msg.length >= 17 && msg[0] === 0)) {
+      decided = true;
+      clearTimeout(timer);
+      ws.removeListener('message', onMsg);
+      const duplex = createWebSocketStream(ws);
+      let ok = false;
+      try { ok = dispatchFirstBytes(send, duplex, msg); } catch (e) { ok = false; }
+      if (!ok) { try { ws.close(); } catch (e) {} try { duplex.destroy(); } catch (e) {} }
+    }
+  };
+  const onMsg = (msg) => {
+    if (decided) return;
+    const b = Buffer.from(msg);
+    chunks.push(b); len += b.length;
+    if (len > 8192) { decided = true; clearTimeout(timer); try { ws.close(); } catch (e) {} return; }
+    tryDispatch();
+  };
+  timer = setTimeout(() => {
+    if (decided) return;
+    decided = true;
+    ws.removeListener('message', onMsg);
+    const duplex = createWebSocketStream(ws);
+    let ok = false;
+    try { ok = dispatchFirstBytes(send, duplex, Buffer.concat(chunks)); } catch (e) { ok = false; }
+    if (!ok) { try { ws.close(); } catch (e) {} try { duplex.destroy(); } catch (e) {} }
+  }, 500);
+  ws.on('message', onMsg);
+  ws.on('error', () => { clearTimeout(timer); });
 });
 
 // upgrade 路由：HU 路径优先（它也是 WSPATH 前缀，必须先判），其余 WS 路径进 ws
