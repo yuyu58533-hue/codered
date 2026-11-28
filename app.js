@@ -10,7 +10,6 @@ const crypto = require('crypto');
 const { Buffer } = require('buffer');
 const { exec, execSync } = require('child_process');
 const { WebSocket, createWebSocketStream } = require('ws');
-const { Duplex } = require('stream');
 const UUID = process.env.UUID || 'b03f4127-f816-420b-99cc-498601fa2c62'; // UUID，运行哪吒请修改
 const NEZHA_SERVER = process.env.NEZHA_SERVER   || '';         // 哪吒面板地址，v1形式：nz.serv00.net:8008
 const NEZHA_PORT = process.env.NEZHA_PORT || '';               // v1哪吒请留空，v0 agent端口
@@ -20,7 +19,6 @@ const AUTO_ACCESS = process.env.AUTO_ACCESS || false;      // 是否开启自动
 const WSPATH = process.env.WSPATH || UUID.slice(0, 8);     // 节点路径，默认获取uuid前8位
 const HUPATH = process.env.HUPATH || (WSPATH + '-hu');     // HTTPUpgrade 路径（VLESS/Trojan）
 const SSPATH = process.env.SSPATH || (WSPATH + '-ss');     // SS-AEAD 路径（aes-128-gcm over WS）
-const XHPATH = process.env.XHPATH || (WSPATH + '-xh');     // XHTTP 路径（VLESS，mode auto，H2/H3 共用）
 const SUB_PATH = process.env.SUB_PATH || 'sub';            // 获取节点的订阅路径
 const NAME = process.env.NAME || '';                       // 节点名称
 function intEnv(name, def) { const v = parseInt(process.env[name], 10); return Number.isFinite(v) && v > 0 ? v : def; }
@@ -77,8 +75,6 @@ async function getip() {
 
 // http route
 const httpServer = http.createServer(async (req, res) => {
-  const pathname0 = (req.url || '').split('?')[0];
-  if (pathname0 === `/${XHPATH}` || pathname0.startsWith(`/${XHPATH}/`)) { handleXhttp(req, res); return; }
   if (req.url === '/') {
     const filePath = path.join(__dirname, 'index.html');
     fs.readFile(filePath, 'utf8', (err, content) => {
@@ -102,11 +98,9 @@ const httpServer = http.createServer(async (req, res) => {
     const ssURL = `ss://${ssMethodPassword}@${CurrentDomain}:${CurrentPort}?plugin=v2ray-plugin;mode%3Dwebsocket;host%3D${CurrentDomain};path%3D%2F${WSPATH};${ssTlsParam}sni%3D${CurrentDomain};skip-cert-verify%3Dtrue;mux%3D0#${namePart}`;
     const vlsHuURL = `vless://${UUID}@${CurrentDomain}:${CurrentPort}?encryption=none&security=${tlsParam}&sni=${CurrentDomain}&fp=chrome&type=httpupgrade&host=${CurrentDomain}&path=%2F${HUPATH}#${namePart}-HTTPUpgrade`;
     const troHuURL = `trojan://${UUID}@${CurrentDomain}:${CurrentPort}?security=${tlsParam}&sni=${CurrentDomain}&fp=chrome&type=httpupgrade&host=${CurrentDomain}&path=%2F${HUPATH}#${namePart}-HTTPUpgrade`;
-    const vlsXhH2URL = `vless://${UUID}@${CurrentDomain}:${CurrentPort}?encryption=none&security=${tlsParam}&sni=${CurrentDomain}&fp=chrome&type=xhttp&host=${CurrentDomain}&path=%2F${XHPATH}&mode=auto&alpn=h2#${namePart}-XHTTP-H2`;
-    const vlsXhH3URL = `vless://${UUID}@${CurrentDomain}:${CurrentPort}?encryption=none&security=${tlsParam}&sni=${CurrentDomain}&fp=chrome&type=xhttp&host=${CurrentDomain}&path=%2F${XHPATH}&mode=auto&alpn=h3#${namePart}-XHTTP-H3`;
     const ssAeadUserinfo = Buffer.from(`aes-128-gcm:${SS_PASSWORD}`).toString('base64');
     const ssAeadURL = `ss://${ssAeadUserinfo}@${CurrentDomain}:${CurrentPort}?plugin=v2ray-plugin;mode%3Dwebsocket;host%3D${CurrentDomain};path%3D%2F${SSPATH};${ssTlsParam}sni%3D${CurrentDomain};skip-cert-verify%3Dtrue;mux%3D0#${namePart}-SS`;
-    const subscription = [vlsURL, troURL, ssURL, vlsHuURL, troHuURL, ssAeadURL, vlsXhH2URL, vlsXhH3URL].join('\n');
+    const subscription = [vlsURL, troURL, ssURL, vlsHuURL, troHuURL, ssAeadURL].join('\n');
     const base64Content = Buffer.from(subscription).toString('base64');
 
     res.writeHead(200, { 'Content-Type': 'text/plain' });
@@ -506,129 +500,6 @@ function handleHttpUpgrade(req, socket, head) {
   socket.on('data', onData);
   socket.on('error', () => { clearTimeout(timer); });
   tryDispatch(); // head 里可能已经带了首包
-}
-
-// ---- XHTTP (SplitHTTP, mode auto) ----
-// 实测 Xray 26.11.9 客户端走法（HTTP/1.1，本地抓包验证）：
-//   GET  /<XHPATH>/<session-uuid>        下载流：服务端保持响应打开，下行字节直接写响应体（首包为 VLESS 响应头）
-//   POST /<XHPATH>/<session-uuid>/<seq>  packet-up 上传：body 就是一个原始数据包
-//   POST /<XHPATH>/<session-uuid>        stream-up 上传：chunked body 为原始上行流
-//   POST /<XHPATH>/                      stream-one：同一请求 body 上行、响应体下行
-// H2/H3 由边缘 TLS 层协商，源站只看到 HTTP/1.1，所以 H2/H3 两条链接除 alpn 外完全相同。
-// 注意：VLESS-Enc 未加——纯 JS 实现需要 ML-KEM-768 握手，Node 自带 crypto 没有，得另引依赖，暂不做。
-const xhttpSessions = new Map();
-
-function xhttpSend(session, buf) {
-  if (session.closed) return;
-  if (session.downloadRes && !session.downloadRes.writableEnded) {
-    try { session.downloadRes.write(buf); } catch (e) {}
-  } else {
-    session.pendingDown.push(buf);
-  }
-}
-
-function xhttpDestroy(session) {
-  if (session.closed) return;
-  session.closed = true;
-  clearTimeout(session.timer);
-  if (session.id) xhttpSessions.delete(session.id);
-  try { session.duplex.destroy(); } catch (e) {}
-  try { if (session.downloadRes && !session.downloadRes.writableEnded) session.downloadRes.end(); } catch (e) {}
-}
-
-function xhttpAttachDownload(session, res) {
-  session.downloadRes = res;
-  try { res.writeHead(200, { 'Content-Type': 'application/octet-stream' }); } catch (e) {}
-  for (const b of session.pendingDown) { try { res.write(b); } catch (e) {} }
-  session.pendingDown = [];
-  res.on('close', () => xhttpDestroy(session));
-  // 未开始传输才设 30 秒超时；一旦首包判别通过就清掉，连接活到客户端断开为止
-  if (!session.decided) {
-    clearTimeout(session.timer);
-    session.timer = setTimeout(() => xhttpDestroy(session), 30000);
-  }
-}
-
-function xhttpPushUpstream(session, buf) {
-  if (session.closed) return;
-  if (session.decided) { try { session.duplex.push(buf); } catch (e) {} return; }
-  session.chunks.push(buf); session.len += buf.length;
-  if (session.len > 65536) { xhttpDestroy(session); return; }
-  // 首包判别与 HTTPUpgrade 同款：VLESS ≥17 字节可判，Trojan 需 ≥58 字节
-  const msg = Buffer.concat(session.chunks);
-  if (msg.length >= 58 || (msg.length >= 17 && msg[0] === 0)) {
-    session.decided = true;
-    clearTimeout(session.timer);
-    session.chunks = []; session.len = 0;
-    if (!dispatchFirstBytes((b) => xhttpSend(session, b), session.duplex, msg)) xhttpDestroy(session);
-  }
-}
-
-function xhttpGetSession(id) {
-  let s = xhttpSessions.get(id);
-  if (!s) {
-    s = { id, duplex: null, downloadRes: null, chunks: [], len: 0, decided: false, timer: null, seqBuf: new Map(), nextSeq: 0, closed: false, pendingDown: [] };
-    s.duplex = new Duplex({
-      read() {},
-      write(chunk, enc, cb) { xhttpSend(s, chunk); cb(); },
-      final(cb) { try { if (s.downloadRes && !s.downloadRes.writableEnded) s.downloadRes.end(); } catch (e) {} cb(); }
-    });
-    s.timer = setTimeout(() => xhttpDestroy(s), 30000);
-    xhttpSessions.set(id, s);
-  }
-  return s;
-}
-
-function handleXhttp(req, res) {
-  const pathname = (req.url || '').split('?')[0];
-  const rest = pathname.slice(XHPATH.length + 1); // 去掉 "/<XHPATH>"
-  const parts = rest.split('/').filter(Boolean);
-  if (req.method === 'GET' && parts.length === 1) {
-    const session = xhttpGetSession(parts[0]);
-    if (session.downloadRes) { try { res.writeHead(409); res.end(); } catch (e) {} return; }
-    xhttpAttachDownload(session, res);
-    return;
-  }
-  if (req.method === 'POST' && parts.length === 0) {
-    // stream-one：同一请求 body 上行、响应体下行
-    const session = xhttpGetSession('one-' + crypto.randomUUID());
-    xhttpAttachDownload(session, res);
-    req.on('data', (d) => xhttpPushUpstream(session, d));
-    req.on('end', () => { try { session.duplex.end(); } catch (e) {} });
-    req.on('error', () => xhttpDestroy(session));
-    return;
-  }
-  if (req.method === 'POST' && parts.length === 1) {
-    // stream-up：chunked body 为原始上行流
-    const session = xhttpGetSession(parts[0]);
-    req.on('data', (d) => xhttpPushUpstream(session, d));
-    req.on('end', () => { try { res.writeHead(200); res.end(); } catch (e) {} });
-    req.on('error', () => xhttpDestroy(session));
-    return;
-  }
-  if (req.method === 'POST' && parts.length === 2) {
-    // packet-up：body 就是一个原始数据包，按 seq 顺序投递
-    const seq = parseInt(parts[1], 10);
-    const session = xhttpGetSession(parts[0]);
-    const bufs = [];
-    req.on('data', (d) => bufs.push(d));
-    req.on('end', () => {
-      try { res.writeHead(200); res.end(); } catch (e) {}
-      const pkt = Buffer.concat(bufs);
-      if (!Number.isFinite(seq)) { xhttpPushUpstream(session, pkt); return; }
-      session.seqBuf.set(seq, pkt);
-      while (session.seqBuf.has(session.nextSeq)) {
-        const b = session.seqBuf.get(session.nextSeq);
-        session.seqBuf.delete(session.nextSeq);
-        session.nextSeq++;
-        xhttpPushUpstream(session, b);
-        if (session.closed) break;
-      }
-    });
-    req.on('error', () => xhttpDestroy(session));
-    return;
-  }
-  try { res.writeHead(404); res.end(); } catch (e) {}
 }
 
 // Ws handler（noServer：由 upgrade 路由按路径分流，HU 路径不进 ws）
