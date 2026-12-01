@@ -1,0 +1,37 @@
+# Fly.io 部署配置：codered（纯 Node.js XHTTP 代理）
+# 机器只建 1 台：fly.toml 没有机器数量字段，部署时须用
+#   fly launch --ha=false
+# 或部署后执行 fly scale count 1；不要配 2 台（默认 2 台会吃光免费额度）。
+# UUID / DOMAIN 等敏感环境变量不在此写死，部署时用 fly secrets set 注入。
+app = "codered-xhttp"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[[services]]
+  internal_port = 3000
+  protocol = "tcp"
+  auto_stop_machines = false
+  auto_start_machines = false
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 80
+    handlers = ["http"]
+
+  [[services.ports]]
+    port = 443
+    handlers = ["tls", "http"]
+
+  [[services.http_checks]]
+    interval = "15s"
+    timeout = "2s"
+    grace_period = "10s"
+    method = "get"
+    path = "/"
+    protocol = "http"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
