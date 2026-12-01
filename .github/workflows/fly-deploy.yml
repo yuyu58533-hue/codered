@@ -1,0 +1,20 @@
+name: Deploy to Fly.io
+
+on:
+  push:
+    branches: [add-xhttp]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - run: flyctl deploy --remote-only
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      - name: Ensure exactly 1 machine (free tier)
+        run: flyctl scale count 1 -a codered-xhttp --yes
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
