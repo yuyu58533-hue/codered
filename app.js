@@ -60,6 +60,15 @@ async function getisp() {
   }
 }
 
+// ISP 只查一次，缓存 1 小时：/sub 每次请求都调外部接口会拖慢订阅响应
+let ispCacheAt = 0;
+const ISP_CACHE_TTL_MS = 3600_000;
+async function getispCached() {
+  if (ISP && Date.now() - ispCacheAt < ISP_CACHE_TTL_MS) return;
+  await getisp();
+  ispCacheAt = Date.now();
+}
+
 async function getip() {
   if (!DOMAIN || DOMAIN === 'your-domain.com') {
       try {
@@ -92,7 +101,7 @@ const httpServer = http.createServer(async (req, res) => {
     });
     return;
   } else if (req.url === `/${SUB_PATH}`) {
-    await getisp();await getip();
+    await getispCached();await getip();
     const namePart = NAME ? `${NAME}-${ISP}` : ISP;
     const tlsParam = Tls === 'tls' ? 'tls' : 'none';
     const ssTlsParam = Tls === 'tls' ? 'tls;' : '';
